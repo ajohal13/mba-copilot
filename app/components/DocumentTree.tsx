@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { useMemo, useRef, useState, type DragEvent } from 'react';
+import { matchesSearch } from '@/lib/doc-search';
 import { isImeComposing } from '@/lib/keyboard';
 import {
   baseName,
@@ -190,6 +191,9 @@ export default function DocumentTree({
   const [dragged, setDragged] = useState<Dragged | null>(null);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Search only hides rows: folder actions still apply to everything inside the folder.
+  const [query, setQuery] = useState('');
+  const searching = query.trim() !== '';
   const busy = working !== null; // see the `working` prop
 
   const tree = useMemo(() => buildTree(documents, folders), [documents, folders]);
@@ -261,7 +265,11 @@ export default function DocumentTree({
     expand(folder ? parentOf(folder.to) : plan.folder);
   };
 
+  const isShown = (node: TreeNode): boolean =>
+    !searching || matchesSearch(node.path, query) || node.children.some(isShown);
+
   const startCreate = (parent: string) => {
+    setQuery(''); // or the new folder could be hidden by the search
     setEditing({ mode: 'create', parent });
     setError(null);
     expand(parent);
@@ -405,6 +413,8 @@ export default function DocumentTree({
   );
 
   const renderNode = (node: TreeNode, depth: number = 0) => {
+    if (!isShown(node)) return null;
+
     if (node.type === 'file' && node.document) {
       const doc = node.document;
       const isSelected = selectedIds.includes(doc.id);
@@ -459,7 +469,7 @@ export default function DocumentTree({
     }
 
     if (node.type === 'folder') {
-      const isExpanded = expandedFolders.has(node.path);
+      const isExpanded = searching || expandedFolders.has(node.path);
       const folderDocIds = node.documentIds;
       const allFolderSelected = folderDocIds.length > 0 && folderDocIds.every((id) => selectedIds.includes(id));
       const someFolderSelected = folderDocIds.some((id) => selectedIds.includes(id)) && !allFolderSelected;
@@ -516,6 +526,15 @@ export default function DocumentTree({
             </div>
             {!isRenaming && (
               <>
+                {folderDocIds.length > 0 && (
+                  <button
+                    onClick={() => onSelectionChange(folderDocIds)}
+                    className="hidden group-hover:block whitespace-nowrap px-1.5 py-0.5 text-xs font-medium text-columbia-700 border border-columbia-300 rounded hover:bg-columbia-100"
+                    title="Search only this folder: tick its documents and untick all others"
+                  >
+                    Only this
+                  </button>
+                )}
                 <button
                   onClick={() => startCreate(node.path)}
                   disabled={busy}
@@ -526,6 +545,8 @@ export default function DocumentTree({
                 </button>
                 <button
                   onClick={() => {
+                    setQuery('');
+                    expand(parentOf(node.path)); // keep the row in view once the search clears
                     setEditing({ mode: 'rename', path: node.path });
                     setError(null);
                   }}
@@ -582,6 +603,25 @@ export default function DocumentTree({
   // overflow-clip, unlike overflow-hidden, still rounds the corners without becoming the
   // header's scroll container, so the sticky header pins to the sidebar's scrolling.
   return (
+    <>
+    {documents.length > 0 && (
+      <input
+        type="search"
+        value={query}
+        onChange={(e) => setQuery(e.target.value)}
+        placeholder="Search documents"
+        aria-label="Search documents"
+        className="w-full mb-2 px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-columbia-300"
+      />
+    )}
+    {documents.some((d) => !selectedIds.includes(d.id)) && (
+      <button
+        onClick={() => onSelectionChange(documents.map((d) => d.id))}
+        className="mb-2 text-xs font-medium text-columbia-700 hover:underline"
+      >
+        Tick all documents
+      </button>
+    )}
     <div className="border-2 border-slate-300 rounded-lg overflow-clip shadow-sm">
       {/* The header doubles as the "top level" drop target while dragging, and stays in
           view while the tree scrolls. It keeps one height either way, so nothing shifts
@@ -635,7 +675,11 @@ export default function DocumentTree({
           No documents yet. Upload some to get started!
         </p>
       )}
+      {searching && !tree.children.some(isShown) && (
+        <p className="text-sm text-slate-400 text-center py-4">No documents match your search.</p>
+      )}
       {working && <p className="px-3 py-1.5 text-xs text-slate-500 border-t border-slate-100">{working}</p>}
     </div>
+    </>
   );
 }

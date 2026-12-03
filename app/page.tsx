@@ -1,8 +1,11 @@
 'use client';
 
 import {
+  Check,
   ChevronDown,
   ChevronRight,
+  Copy,
+  Download,
   FileText,
   FolderUp,
   Menu,
@@ -16,6 +19,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDropzone, type DropEvent } from 'react-dropzone';
 import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import DocumentTree from './components/DocumentTree';
 import PasswordGate from './components/PasswordGate';
 import SetupDiagnostics from './components/SetupDiagnostics';
@@ -52,6 +56,9 @@ import {
   uploadPath,
   withUploadedDocument,
 } from '@/lib/uploads';
+import { chatToText } from '@/lib/export-chat';
+import { isImeComposing } from '@/lib/keyboard';
+import { STUDY_MODES, studyPrompt } from '@/lib/study-modes';
 
 // Chunks embedded per /embed-batch request. A whole batch's text stays well
 // under Vercel's 4.5MB body limit, and each request finishes well under the
@@ -142,7 +149,9 @@ export default function Home() {
   const [diagnostics, setDiagnostics] = useState<DiagnosticsResult | null>(null);
   const [settings, setSettings] = useState<ChatSettings>(DEFAULT_SETTINGS);
   const [expandedSources, setExpandedSources] = useState<Set<number>>(new Set());
+  const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const questionRef = useRef<HTMLTextAreaElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   // The latest lists, for code that reads them after an await or from a callback made
   // once (processFiles), where the state it closes over can be out of date.
@@ -249,15 +258,22 @@ export default function Home() {
     }
   }, [error]);
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!input.trim() || isLoading) return;
+  // The question box grows with its text, up to its CSS max height, then scrolls.
+  useEffect(() => {
+    const box = questionRef.current;
+    if (!box) return;
+    box.style.height = 'auto';
+    box.style.height = `${box.scrollHeight + box.offsetHeight - box.clientHeight}px`;
+  }, [input, sidebarOpen, sidebarWidth]);
+
+  const sendMessage = async (text: string) => {
+    if (!text.trim() || isLoading) return;
     // undefined searches every document, [] none, and null means the document list
     // hasn't loaded, so the ticks can't be honoured yet (see lib/selection.ts).
     const scope = retrievalScope(selectedDocIds, documents.map((d) => d.id), documentsLoaded);
     if (scope === null) return;
 
-    const userMessage = input.trim();
+    const userMessage = text.trim();
     setInput('');
     setMessages((prev) => [...prev, { role: 'user', content: userMessage }]);
     setIsLoading(true);
@@ -303,6 +319,37 @@ export default function Home() {
     } finally {
       setIsLoading(false);
     }
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void sendMessage(input);
+  };
+
+  // Enter sends; Shift+Enter adds a line.
+  const handleQuestionKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key !== 'Enter' || e.shiftKey || isImeComposing(e.nativeEvent)) return;
+    e.preventDefault();
+    void sendMessage(input);
+  };
+
+  const copyAnswer = async (index: number, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedIndex(index);
+      setTimeout(() => setCopiedIndex((current) => (current === index ? null : current)), 2000);
+    } catch {
+      setError("Couldn't copy. Select the text and copy it by hand.");
+    }
+  };
+
+  const downloadChat = () => {
+    const url = URL.createObjectURL(new Blob([chatToText(messages)], { type: 'text/plain' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `mba-copilot-chat-${new Date().toISOString().slice(0, 10)}.txt`;
+    link.click();
+    URL.revokeObjectURL(url);
   };
 
   const processFiles = useCallback(async (files: File[]) => {
@@ -676,6 +723,7 @@ export default function Home() {
     setInput('');
     setError(null);
     setExpandedSources(new Set());
+    setCopiedIndex(null);
   };
 
   const toggleSources = (messageIndex: number) => {
@@ -899,6 +947,16 @@ export default function Home() {
                 )}
               </div>
             </div>
+            {messages.length > 0 && (
+              <button
+                onClick={downloadChat}
+                className="p-2 hover:bg-slate-100 rounded-lg transition-colors"
+                title="Download chat"
+                aria-label="Download chat"
+              >
+                <Download className="w-5 h-5 text-slate-600" />
+              </button>
+            )}
             <button
               onClick={handleNewChat}
               className="p-2 hover:bg-slate-100 rounded-lg transition-colors"
@@ -953,13 +1011,35 @@ export default function Home() {
                           : 'bg-white border border-slate-200'
                       } rounded-2xl px-4 py-3 shadow-sm`}
                     >
-                      <div
-                        className={`markdown-content ${
-                          msg.role === 'user' ? 'text-white' : 'text-slate-700'
-                        }`}
-                      >
-                        <ReactMarkdown>{msg.content}</ReactMarkdown>
-                      </div>
+                      {msg.role === 'user' ? (
+                        // Shown as typed, so the student's line breaks are kept.
+                        <p className="whitespace-pre-wrap break-words">{msg.content}</p>
+                      ) : (
+                        <div className="markdown-content text-slate-700">
+                          <ReactMarkdown
+                            remarkPlugins={[[remarkGfm, { singleTilde: false }]]}
+                            components={{
+                              // A wide table scrolls inside the bubble.
+                              table: ({ children }) => (
+                                <div className="overflow-x-auto mb-3">
+                                  <table>{children}</table>
+                                </div>
+                              ),
+                            }}
+                          >
+                            {msg.content}
+                          </ReactMarkdown>
+                        </div>
+                      )}
+                      {msg.role === 'assistant' && (
+                        <button
+                          onClick={() => void copyAnswer(i, msg.content)}
+                          className="mt-1 flex items-center gap-1 text-xs text-slate-500 hover:text-columbia-600"
+                        >
+                          {copiedIndex === i ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                          {copiedIndex === i ? 'Copied' : 'Copy'}
+                        </button>
+                      )}
                       {msg.sources && msg.sources.length > 0 && (
                         <div className="mt-4 pt-4 border-t border-slate-200">
                           <button
@@ -1030,11 +1110,29 @@ export default function Home() {
 
           {/* Input */}
           <div className="border-t border-slate-200 bg-white p-4">
-            <form onSubmit={handleSubmit} className="max-w-3xl mx-auto flex gap-3">
-              <input
-                type="text"
+            <div className="max-w-3xl mx-auto mb-2 flex flex-wrap items-center gap-2">
+              {STUDY_MODES.map((mode) => (
+                <button
+                  key={mode.id}
+                  type="button"
+                  onClick={() => void sendMessage(studyPrompt(mode.id, input))}
+                  disabled={isLoading || !documentsLoaded}
+                  title={`${mode.hint}. Uses what's in the question box as the topic.`}
+                  className="px-3 py-1.5 text-xs font-medium text-columbia-700 border border-columbia-300 rounded-full hover:bg-columbia-50 disabled:opacity-50 transition-colors"
+                >
+                  {mode.label}
+                </button>
+              ))}
+              <span className="text-xs text-slate-400 hidden sm:inline">Type a topic first, or leave blank</span>
+            </div>
+            <form onSubmit={handleSubmit} className="max-w-3xl mx-auto flex items-end gap-3">
+              <textarea
+                ref={questionRef}
+                rows={1}
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
+                onKeyDown={handleQuestionKeyDown}
+                aria-label="Question"
                 placeholder={
                   !documentsLoaded
                     ? (documentsError ?? 'Loading your documents...')
@@ -1044,7 +1142,7 @@ export default function Home() {
                         ? 'No documents ticked: tick one in the sidebar to search it...'
                         : `Ask about ${searchScope}...`
                 }
-                className="flex-1 px-4 py-3 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-columbia-500 focus:border-transparent transition-shadow"
+                className="flex-1 min-w-0 max-h-52 resize-none overflow-y-auto px-4 py-3 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-columbia-500 focus:border-transparent transition-shadow"
                 disabled={isLoading}
               />
               <button
